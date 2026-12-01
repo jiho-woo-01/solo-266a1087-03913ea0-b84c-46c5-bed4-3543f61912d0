@@ -140,6 +140,40 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             {item["id"]: item["port"] for item in body}, self.ingest_ports
         )
+        for item in body:
+            # Cache record observability is exposed with the N bound.
+            self.assertEqual(item["max_pending"], 5)
+            self.assertEqual(item["cache_records"], 0)
+            self.assertEqual(item["cached"], item["cache_records"])
+            self.assertEqual(item["pending"], item["cache_records"])
+            self.assertLessEqual(item["cache_records"], 5)
+
+    async def test_programs_report_bounded_cache_records(self) -> None:
+        status, _ = await self._register("t1", self.receiver_ports[0], "1")
+        self.assertEqual(status, 201)
+
+        # 12 datagrams into program 1 with N=5: the shared cache keeps 5.
+        for number in range(12):
+            await self._send_ingest("1", f"cache-{number:02d}".encode())
+        # Give the ingest callbacks a moment to run (sends are UDP).
+        await asyncio.sleep(0.1)
+
+        status, body = await _request(self.app, "GET", "/programs")
+        self.assertEqual(status, 200)
+        by_id = {item["id"]: item for item in body}
+        self.assertEqual(by_id["1"]["cache_records"], 5)
+        self.assertEqual(by_id["1"]["pending"], 5)
+        self.assertEqual(by_id["1"]["subscribers"], 1)
+        # Program 2 untouched.
+        self.assertEqual(by_id["2"]["cache_records"], 0)
+
+        # The registered terminal's snapshot stays consistent: it drains with
+        # interval 0, so it receives the stream; the cache metric is the
+        # program-level ring occupancy, not the terminal's sent count.
+        status, terminal = await _request(self.app, "GET", "/terminals/t1")
+        self.assertEqual(status, 200)
+        self.assertEqual(terminal["program"], "1")
+        self.assertGreaterEqual(terminal["sent"], 1)
 
     async def test_register_list_switch_delete(self) -> None:
         status, body = await self._register("t1", self.receiver_ports[0], "1")

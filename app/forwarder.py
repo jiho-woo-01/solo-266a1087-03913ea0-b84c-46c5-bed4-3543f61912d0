@@ -1,25 +1,40 @@
-"""Forwarding engine: two UDP ingest sockets, per-terminal delivery.
+"""Forwarding engine: two UDP ingest sockets, per-program bounded cache and
+per-terminal cursor delivery.
 
-Design notes
+Architecture
 ------------
-* Each configured program owns one UDP socket bound on the local host. Every
-  datagram received there is forwarded byte-for-byte (payload only) to every
-  terminal currently subscribed to that program.
-* Each terminal has its own bounded backlog of the newest N packets, its own
-  pacing timer and its own sender task. A slow terminal therefore never blocks
-  or delays any other terminal.
-* The backlog is ordered by arrival; the sender drains it oldest-first. When a
-  new datagram would exceed N, the oldest pending datagram is dropped, so the
-  terminal keeps the *newest* N.
-* Switching takes effect atomically. The state swap is performed while holding
-  the terminal's ``send_lock``, which the sender also holds across the actual
-  ``sendto``. After a switch returns:
-    - the old backlog has been discarded, and
-    - no datagram received under the previous program can still be on its way
-      (an in-flight send completes before the swap is allowed to proceed), and
-    - only datagrams received under the new program are delivered.
-  The switch never waits for the backlog to drain; at most it waits for one
-  in-flight datagram.
+* Each configured program owns one UDP socket bound on the local host and one
+  :class:`ProgramCache`: a FIFO ring of at most ``MAX_PENDING`` (``N``)
+  datagram *records*. Every datagram received on the program socket is stored
+  exactly once in that ring (the payload ``bytes`` object is shared by
+  reference with every terminal delivery), so the per-program queue cache can
+  never grow beyond ``N`` records no matter how many terminals are attached.
+  ``GET /programs`` reports the number of records currently occupied in each
+  program cache.
+* Each terminal keeps fixed-size delivery state: its current program, a
+  monotonic cursor (the sequence number of the next record it should send),
+  cumulative counters, a wake event, a send lock and its own sender task. In
+  addition it may hold exactly one datagram outside the cache: the record
+  currently inside the actual ``sendto`` (the in-flight packet).
+* The sender claims the next eligible cache record at the terminal's own
+  ``interval`` pace and advances the cursor past the claimed record *before*
+  sending. Consequently an in-flight datagram is neither counted as
+  ``pending`` nor as ``dropped_overflow``.
+* Overflow is accounted eagerly and synchronously inside :meth:`ingest`, which
+  never awaits and therefore cannot interleave with the sender or a switch.
+  When the program cache evicts its oldest record, every subscribed terminal
+  for whom that record was still the earliest unclaimed pending packet
+  (``cursor_seq <= evicted.seq``) is credited one ``dropped_overflow``. The
+  terminal's ``pending`` is the number of cache records at/after its cursor.
+  Both values are therefore exact in API snapshots even while the terminal is
+  sleeping between paced sends.
+* Switching / (re)registration takes effect atomically under the terminal's
+  ``send_lock`` -- the same lock the sender holds across the actual
+  ``sendto`` -- so a switch waits for at most one in-flight datagram. The
+  terminal cursor is then pointed at the tail of the *selected* program's
+  cache: only records received after the boundary are ever delivered to it.
+  Counters are cumulative for the lifetime of the terminal and are never
+  reset by a switch, so overflow from before the switch keeps counting.
 
 This module imports only the standard library so the core logic is testable
 without any web framework installed.
@@ -42,16 +57,84 @@ Datagram = bytes
 SockAddr = tuple
 
 
+@dataclass(frozen=True)
+class CacheRecord:
+    """One datagram record stored in a :class:`ProgramCache`.
+
+    ``seq`` is the per-program arrival order (monotonic, starting at 1) and
+    ``payload`` is the unmodified UDP payload. The same object is referenced
+    by the terminal sender while the record is in flight.
+    """
+
+    seq: int
+    payload: Datagram
+
+
+@dataclass
+class ProgramCache:
+    """Bounded FIFO cache of the newest ``max_records`` records of a program.
+
+    The ring itself is the program-level queue cache: ``len(records)`` is the
+    number of datagram records currently occupied for this program and is at
+    most ``max_records`` (``MAX_PENDING``).
+    """
+
+    program_id: str
+    max_records: int
+    records: Deque[CacheRecord] = field(default_factory=deque)
+    next_seq: int = 1
+    received: int = 0
+    evicted: int = 0
+
+    def add(self, payload: Datagram) -> CacheRecord:
+        record = CacheRecord(self.next_seq, payload)
+        self.next_seq += 1
+        self.records.append(record)
+        self.received += 1
+        return record
+
+    def evict_overflow(self) -> Optional[CacheRecord]:
+        """Drop the oldest record if the cache exceeds its bound (one at a time)."""
+
+        if len(self.records) > self.max_records:
+            record = self.records.popleft()
+            self.evicted += 1
+            return record
+        return None
+
+    def occupancy(self) -> int:
+        """Number of datagram records currently held by this program cache."""
+
+        return len(self.records)
+
+    def tail_seq(self) -> int:
+        """Sequence number that the next added record will receive.
+
+        A terminal registering or switching at this instant sets its cursor
+        to this value, which makes the first record it is eligible for the
+        very next one received after the effect took place.
+        """
+
+        return self.next_seq
+
+
 @dataclass
 class Terminal:
-    """A single receiving terminal registered over HTTP."""
+    """A single receiving terminal registered over HTTP.
+
+    The queue state is fixed-size (a cursor plus counters); the only packet
+    held outside the shared program cache is the one currently being sent by
+    the sender task.
+    """
 
     id: str
     address: SockAddr
     interval: float
     program: str
     generation: int = 0
-    pending: Deque[tuple[int, Datagram]] = field(default_factory=deque)
+    # Next per-program record sequence this terminal may send. Records with
+    # seq >= cursor_seq and still present in the program cache are pending.
+    cursor_seq: int = 1
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     task: Optional["asyncio.Task[None]"] = None
@@ -110,13 +193,17 @@ async def resolve_address(address: tuple[str, int]) -> SockAddr:
 
 
 class Forwarder:
-    """Owns the ingest sockets, the terminal registry and all sender tasks."""
+    """Owns the ingest sockets, program caches, terminal registry and senders."""
 
     def __init__(self, settings: Settings, *, send=None) -> None:
         self.settings = settings
         self.max_pending = settings.max_pending
         self._programs: Dict[str, Program] = {
             program.id: program for program in settings.programs
+        }
+        self._caches: Dict[str, ProgramCache] = {
+            program.id: ProgramCache(program.id, settings.max_pending)
+            for program in settings.programs
         }
         self._subscribers: Dict[str, set[str]] = {
             program_id: set() for program_id in self._programs
@@ -125,6 +212,7 @@ class Forwarder:
         self._transports: list[asyncio.DatagramTransport] = []
         self._protocols: list["_IngestProtocol"] = []
         self._sender_sock: Optional[socket.socket] = None
+        self._sender_transport: Optional[asyncio.DatagramTransport] = None
         self._send = send  # test hook: async (sockaddr, payload) -> None
         self._closed = False
 
@@ -141,12 +229,20 @@ class Forwarder:
         loop = asyncio.get_running_loop()
         if self._sender_sock is None:
             self._sender_sock = _make_sender_socket()
+        if self._sender_transport is None:
+            # A DatagramTransport (rather than loop.sock_sendto) is used for
+            # terminal delivery because it is implemented by every event loop,
+            # including uvloop used by uvicorn[standard]; sock_sendto raises
+            # NotImplementedError on uvloop.
+            self._sender_transport, _ = await loop.create_datagram_endpoint(
+                _SenderProtocol, sock=self._sender_sock
+            )
         for program in self.settings.programs:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 # A deep receive buffer absorbs ingest bursts without kernel
-                # drops; the per-terminal bound still limits application state.
+                # drops; the per-program N-record bound still limits app state.
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
             except OSError:  # pragma: no cover - platform dependent
                 pass
@@ -174,29 +270,71 @@ class Forwarder:
             ports[program.id] = sock.getsockname()[1]
         return ports
 
+    def cache_occupancy(self, program_id: str) -> int:
+        """Number of datagram records currently held by a program cache."""
+
+        cache = self._caches.get(program_id)
+        return cache.occupancy() if cache is not None else 0
+
+    def subscriber_count(self, program_id: str) -> int:
+        """Number of terminals currently subscribed to a program."""
+
+        return len(self._subscribers.get(program_id, ()))
+
+    def cache_stats(self) -> list[dict]:
+        """Per-program cache occupancy and counters for the control plane."""
+
+        stats = []
+        for program_id, program in self._programs.items():
+            cache = self._caches[program_id]
+            stats.append(
+                {
+                    "id": program_id,
+                    "port": program.port,
+                    "cache_records": cache.occupancy(),
+                    "max_pending": self.max_pending,
+                    "received": cache.received,
+                    "evicted": cache.evicted,
+                    "subscribers": len(self._subscribers.get(program_id, ())),
+                }
+            )
+        return stats
+
     def ingest(self, program_id: str, payload: Datagram) -> None:
-        """Fan one datagram out to every terminal subscribed to ``program_id``.
+        """Store one datagram in the program cache and fan it out.
 
         Synchronous on purpose: it never yields to the event loop, so the
-        subscription check and the enqueue are atomic with respect to
-        :meth:`switch_program` (which performs its swap without awaiting).
+        cache update, overflow attribution and wake are atomic with respect
+        to :meth:`switch_program` and the sender's claim section.
         """
 
         if self._closed:
             return
+        cache = self._caches.get(program_id)
+        if cache is None:
+            return
+        cache.add(payload)
+        evicted = cache.evict_overflow()
+
         subscribers = self._subscribers.get(program_id)
         if not subscribers:
             return
+
+        # Attribute the evicted record to every terminal that had not yet
+        # claimed it: for such a terminal the evicted record is exactly its
+        # earliest pending packet dropped by the N-packet backlog bound.
+        if evicted is not None:
+            for terminal_id in list(subscribers):
+                terminal = self._terminals.get(terminal_id)
+                if terminal is None or terminal.program != program_id:
+                    continue
+                if terminal.cursor_seq <= evicted.seq:
+                    terminal.dropped_overflow += 1
+
         for terminal_id in list(subscribers):
             terminal = self._terminals.get(terminal_id)
             if terminal is None or terminal.program != program_id:
                 continue
-            pending = terminal.pending
-            pending.append((terminal.generation, payload))
-            # Keep only the newest N by arrival order.
-            while len(pending) > self.max_pending:
-                pending.popleft()
-                terminal.dropped_overflow += 1
             terminal.wake.set()
 
     # --------------------------------------------------------------- terminals
@@ -210,9 +348,10 @@ class Forwarder:
     ) -> Terminal:
         """Create a terminal, or update an existing one with the same id.
 
-        Re-registering with the same program keeps the backlog and just updates
-        the endpoint/interval. Changing the program behaves like
-        :meth:`switch_program` (backlog discarded, generation bumped).
+        Re-registering with the same program keeps the delivery cursor and all
+        counters and just updates the endpoint/interval. Changing the program
+        behaves like :meth:`switch_program` (cursor moved to the cache tail,
+        generation bumped); cumulative overflow counters are preserved.
         """
 
         if not terminal_id:
@@ -224,6 +363,7 @@ class Forwarder:
             raise ValueError(f"unknown program: {chosen!r}")
         host, port = parse_address(address)
         sockaddr = await resolve_address((host, port))
+        cache = self._caches[chosen]
 
         terminal = self._terminals.get(terminal_id)
         if terminal is None:
@@ -232,6 +372,8 @@ class Forwarder:
                 address=sockaddr,
                 interval=interval,
                 program=chosen,
+                # Only records arriving after registration are eligible.
+                cursor_seq=cache.tail_seq(),
             )
             self._terminals[terminal_id] = terminal
             self._subscribers[chosen].add(terminal_id)
@@ -249,12 +391,14 @@ class Forwarder:
         async with terminal.send_lock:
             if terminal.program != chosen:
                 self._subscribers[terminal.program].discard(terminal_id)
-                terminal.pending.clear()
-                terminal.generation += 1
                 terminal.program = chosen
+                # Clean slate on the new program: future records only.
+                terminal.cursor_seq = self._caches[chosen].tail_seq()
+                terminal.generation += 1
                 self._subscribers[chosen].add(terminal_id)
             terminal.address = sockaddr
             terminal.interval = interval
+        terminal.wake.set()
         logger.info(
             "updated terminal %s -> %s on program %s", terminal_id, address, chosen
         )
@@ -263,16 +407,19 @@ class Forwarder:
     async def switch_program(self, terminal_id: str, program_id: str) -> Terminal:
         """Atomically switch a terminal to another program.
 
-        Never waits for the backlog: the old backlog is dropped, and at most an
-        already in-flight datagram is allowed to finish before the swap. Once
-        this coroutine returns, every datagram subsequently sent to the
-        terminal was received from the new program after the switch took
-        effect.
+        Never waits for the backlog to drain: the terminal cursor is moved to
+        the target cache tail immediately, and at most an already in-flight
+        datagram is allowed to finish (the swap takes the sender's lock, which
+        is held across ``sendto``). Once this coroutine returns, every
+        datagram subsequently sent to the terminal was received from the
+        selected program after the switch took effect. Cumulative counters
+        (including ``dropped_overflow`` from before the switch) are kept.
         """
 
         terminal = self._terminal_or_raise(terminal_id)
         if program_id not in self._programs:
             raise ValueError(f"unknown program: {program_id!r}")
+        cache = self._caches[program_id]
 
         async with terminal.send_lock:
             old_program = terminal.program
@@ -280,11 +427,12 @@ class Forwarder:
                 self._subscribers[old_program].discard(terminal_id)
                 self._subscribers[program_id].add(terminal_id)
                 terminal.program = program_id
-            # Drop everything received before this point, including a backlog
-            # from the same program: the caller asked for a clean slate, and
-            # the guarantee then holds unconditionally.
-            terminal.pending.clear()
+            # Move to the tail even for a same-program "switch": the caller
+            # asked for a clean slate, and the guarantee then holds
+            # unconditionally.
+            terminal.cursor_seq = cache.tail_seq()
             terminal.generation += 1
+        terminal.wake.set()
         logger.info("terminal %s switched to program %s", terminal_id, program_id)
         return terminal
 
@@ -295,8 +443,9 @@ class Forwarder:
         # Do this synchronously so no further datagram is queued for it.
         self._subscribers[terminal.program].discard(terminal_id)
         terminal.program = ""
-        terminal.pending.clear()
+        terminal.cursor_seq = 0
         terminal.generation += 1
+        terminal.wake.set()
         task = terminal.task
         terminal.task = None
         if task is not None:
@@ -316,6 +465,28 @@ class Forwarder:
     def get(self, terminal_id: str) -> Terminal:
         return self._terminal_or_raise(terminal_id)
 
+    def pending_count(self, terminal: Terminal) -> int:
+        """Exact number of cached records still owed to this terminal."""
+
+        cache = self._caches.get(terminal.program) if terminal.program else None
+        if cache is None:
+            return 0
+        return sum(
+            1 for record in cache.records if record.seq >= terminal.cursor_seq
+        )
+
+    def pending_payloads(self, terminal: Terminal) -> list[Datagram]:
+        """Pending payloads in arrival order (test/debug helper)."""
+
+        cache = self._caches.get(terminal.program) if terminal.program else None
+        if cache is None:
+            return []
+        return [
+            record.payload
+            for record in cache.records
+            if record.seq >= terminal.cursor_seq
+        ]
+
     def snapshot(self, terminal: Terminal) -> dict:
         host, port = terminal.address[0], terminal.address[1]
         address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
@@ -324,7 +495,7 @@ class Forwarder:
             "address": address,
             "interval": terminal.interval,
             "program": terminal.program,
-            "pending": len(terminal.pending),
+            "pending": self.pending_count(terminal),
             "sent": terminal.sent,
             "dropped_overflow": terminal.dropped_overflow,
             "dropped_stale": terminal.dropped_stale,
@@ -338,45 +509,58 @@ class Forwarder:
             raise KeyError(terminal_id) from None
 
     # ------------------------------------------------------------------ sender
+    def _claim_next(self, terminal: Terminal) -> Optional[CacheRecord]:
+        """Claim the terminal's next pending record and advance its cursor.
+
+        Must be called while holding ``terminal.send_lock``. If the cursor
+        points past records that were already evicted from the shared cache
+        (their overflow was counted eagerly at ingest), the cursor jumps to
+        the oldest retained record so delivery stays in arrival order.
+        """
+
+        cache = self._caches.get(terminal.program) if terminal.program else None
+        if cache is None:
+            return None
+        next_record: Optional[CacheRecord] = None
+        for record in cache.records:  # arrival order (oldest first)
+            if record.seq >= terminal.cursor_seq:
+                next_record = record
+                break
+        if next_record is None:
+            return None
+        terminal.cursor_seq = next_record.seq + 1
+        return next_record
+
     async def _sender_loop(self, terminal: Terminal) -> None:
         try:
             while True:
-                if not terminal.pending:
+                if self.pending_count(terminal) == 0:
                     terminal.wake.clear()
-                    if not terminal.pending:
+                    if self.pending_count(terminal) == 0:
                         await terminal.wake.wait()
                     continue
 
-                attempted = False
                 async with terminal.send_lock:
-                    if not terminal.pending:
+                    record = self._claim_next(terminal)
+                    if record is None:
                         continue
-                    generation = terminal.generation
-                    item_generation, payload = terminal.pending.popleft()
-                    if item_generation != generation:
-                        terminal.dropped_stale += 1
+                    try:
+                        await self._deliver(terminal, record.payload)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # a bad endpoint must not kill the task
+                        terminal.failures += 1
+                        logger.warning(
+                            "send to terminal %s (addr=%s) failed: %r",
+                            terminal.id,
+                            terminal.address,
+                            exc,
+                            exc_info=True,
+                        )
                     else:
-                        attempted = True
-                        try:
-                            await self._deliver(terminal, payload)
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:  # a bad endpoint must not kill the task
-                            terminal.failures += 1
-                            logger.warning(
-                                "send to terminal %s failed: %s", terminal.id, exc
-                            )
-                        else:
-                            terminal.sent += 1
-                        if terminal.generation != generation:
-                            # A switch happened while the datagram was in
-                            # flight. Keep only the new generation's backlog.
-                            terminal.pending = deque(
-                                item
-                                for item in terminal.pending
-                                if item[0] == terminal.generation
-                            )
-                if attempted and terminal.interval > 0:
+                        terminal.sent += 1
+
+                if terminal.interval > 0:
                     await asyncio.sleep(terminal.interval)
                 else:
                     # Yield so one busy terminal cannot monopolise the loop
@@ -389,10 +573,21 @@ class Forwarder:
         if self._send is not None:
             await self._send(terminal.address, payload)
             return
-        loop = asyncio.get_running_loop()
-        if self._sender_sock is None:
-            self._sender_sock = _make_sender_socket()
-        await loop.sock_sendto(self._sender_sock, payload, terminal.address)
+        transport = self._sender_transport
+        if transport is None:
+            # Defensive lazy setup for callers that use the engine without
+            # awaiting start(); production and the real-socket tests call it.
+            loop = asyncio.get_running_loop()
+            if self._sender_sock is None:
+                self._sender_sock = _make_sender_socket()
+            transport, _ = await loop.create_datagram_endpoint(
+                _SenderProtocol, sock=self._sender_sock
+            )
+            self._sender_transport = transport
+        # sendto on a DatagramTransport performs the UDP send synchronously
+        # (the sender holds terminal.send_lock across this call), so the
+        # switch lock still covers the actual datagram transmission.
+        transport.sendto(payload, terminal.address)
 
     async def close(self) -> None:
         self._closed = True
@@ -406,13 +601,15 @@ class Forwarder:
             transport.close()
         self._transports.clear()
         self._protocols.clear()
+        if self._sender_transport is not None:
+            self._sender_transport.close()
+            self._sender_transport = None
+        # The transport owns the socket passed to create_datagram_endpoint.
+        self._sender_sock = None
         self._terminals.clear()
         self._subscribers = {program_id: set() for program_id in self._programs}
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        if self._sender_sock is not None:
-            self._sender_sock.close()
-            self._sender_sock = None
 
 
 def _make_sender_socket() -> socket.socket:
@@ -439,3 +636,18 @@ class _IngestProtocol(asyncio.DatagramProtocol):
 
     def error_received(self, exc: Exception) -> None:  # pragma: no cover
         logger.warning("ingest socket error on program %s: %s", self.program_id, exc)
+
+
+class _SenderProtocol(asyncio.DatagramProtocol):
+    """Minimal protocol for the shared terminal-sending datagram transport."""
+
+    def __init__(self) -> None:
+        self.transport: Optional[asyncio.DatagramTransport] = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport  # type: ignore[assignment]
+
+    def error_received(self, exc: Exception) -> None:  # pragma: no cover
+        # Typically a deferred ICMP error (e.g. destination port unreachable);
+        # per-terminal send failures from sendto are still counted by the loop.
+        logger.debug("sender socket error: %r", exc)

@@ -46,6 +46,15 @@ class ProgramSwitch(BaseModel):
 class ProgramInfo(BaseModel):
     id: str
     port: int
+    # Number of datagram records currently occupied in this program's bounded
+    # cache (at most max_pending = MAX_PENDING). ``cache_records`` is the
+    # canonical field; ``cached`` and ``pending`` are accepted aliases for
+    # the same value so operators/scripts can use either vocabulary.
+    cache_records: int = 0
+    cached: int = 0
+    pending: int = 0
+    max_pending: int = 0
+    subscribers: int = 0
 
 
 class TerminalInfo(BaseModel):
@@ -97,13 +106,22 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/programs", response_model=list[ProgramInfo])
     async def programs() -> list[ProgramInfo]:
         # Report the ports actually bound (they equal the configured ones in
-        # real deployments and differ only when a test configured port 0).
+        # real deployments and differ only when a test configured port 0),
+        # together with the per-program bounded cache occupancy.
         try:
             bound = forwarder.bound_ports()
         except Exception:  # not started yet
             bound = {}
         return [
-            ProgramInfo(id=program.id, port=bound.get(program.id, program.port))
+            ProgramInfo(
+                id=program.id,
+                port=bound.get(program.id, program.port),
+                cache_records=forwarder.cache_occupancy(program.id),
+                cached=forwarder.cache_occupancy(program.id),
+                pending=forwarder.cache_occupancy(program.id),
+                max_pending=resolved.max_pending,
+                subscribers=forwarder.subscriber_count(program.id),
+            )
             for program in resolved.programs
         ]
 

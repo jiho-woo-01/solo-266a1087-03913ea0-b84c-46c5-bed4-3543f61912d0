@@ -122,18 +122,21 @@ class BoundedBacklogTests(unittest.IsolatedAsyncioTestCase):
             "t", "127.0.0.1:9201", interval=0.02, program="a"
         )
         self.fwd.ingest("a", b"p1")
-        # The first packet is popped from the backlog and is now in flight.
+        # The first packet is claimed from the cursor and is now in flight.
         await wait_for(
-            lambda: self.net.awaiting == 1 and not terminal.pending,
+            lambda: self.net.awaiting == 1
+            and self.fwd.pending_count(terminal) == 0,
             what="first send in flight",
         )
         for number in range(2, 7):
             self.fwd.ingest("a", f"p{number}".encode())
         self.assertEqual(
-            [payload for _, payload in terminal.pending],
+            self.fwd.pending_payloads(terminal),
             [b"p4", b"p5", b"p6"],
         )
         self.assertEqual(terminal.dropped_overflow, 2)
+        # The shared program cache itself never holds more than N records.
+        self.assertEqual(self.fwd.cache_occupancy("a"), 3)
 
         gate.set()
         await wait_for(lambda: len(self.net.sent) >= 4, what="drain")
@@ -166,10 +169,14 @@ class BoundedBacklogTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(slow.sent, 0)
         self.assertEqual(
-            [payload for _, payload in slow.pending], [b"x6", b"x7", b"x8"]
+            self.fwd.pending_payloads(slow), [b"x6", b"x7", b"x8"]
         )
+        self.assertEqual(self.fwd.pending_count(slow), 3)
         self.assertEqual(slow.dropped_overflow, 5)
         self.assertEqual(fast.dropped_overflow, 5)
+        # One shared N-record cache serves both terminals: the program cache
+        # occupancy is bounded by N, not multiplied by the terminal count.
+        self.assertEqual(self.fwd.cache_occupancy("a"), 3)
 
         slow_gate.set()
         await wait_for(lambda: slow.sent == 4, what="slow drain")
@@ -206,18 +213,18 @@ class SwitchTests(unittest.IsolatedAsyncioTestCase):
         # While the sender is pacing, a backlog builds up.
         for number in range(5):
             self.fwd.ingest("a", f"old{number}".encode())
-        self.assertEqual(len(terminal.pending), 5)
+        self.assertEqual(self.fwd.pending_count(terminal), 5)
 
         loop = asyncio.get_running_loop()
         started = loop.time()
         await asyncio.wait_for(self.fwd.switch_program("t", "b"), timeout=0.1)
         self.assertLess(loop.time() - started, 0.05)
         self.assertEqual(terminal.program, "b")
-        self.assertEqual(len(terminal.pending), 0)
+        self.assertEqual(self.fwd.pending_count(terminal), 0)
 
         # Old-program traffic is no longer queued for this terminal.
         self.fwd.ingest("a", b"stale")
-        self.assertEqual(len(terminal.pending), 0)
+        self.assertEqual(self.fwd.pending_count(terminal), 0)
 
         self.fwd.ingest("b", b"fresh")
         await wait_for(
@@ -261,9 +268,9 @@ class SwitchTests(unittest.IsolatedAsyncioTestCase):
         self.fwd.ingest("a", b"first")
         await wait_for(lambda: terminal.sent == 1, what="initial delivery")
         self.fwd.ingest("a", b"queued")
-        self.assertEqual(len(terminal.pending), 1)
+        self.assertEqual(self.fwd.pending_count(terminal), 1)
         await self.fwd.switch_program("t", "a")
-        self.assertEqual(len(terminal.pending), 0)
+        self.assertEqual(self.fwd.pending_count(terminal), 0)
 
     async def test_unknown_terminal_and_program_raise(self) -> None:
         with self.assertRaises(KeyError):
@@ -298,13 +305,13 @@ class RegistrationTests(unittest.IsolatedAsyncioTestCase):
         self.fwd.ingest("a", b"first")
         await wait_for(lambda: terminal.sent == 1, what="initial delivery")
         self.fwd.ingest("a", b"second")
-        self.assertEqual(len(terminal.pending), 1)
+        self.assertEqual(self.fwd.pending_count(terminal), 1)
 
         await self.fwd.register(
             "t", "127.0.0.1:9412", interval=0.01, program="a"
         )
         self.assertEqual(terminal.address, ("127.0.0.1", 9412))
-        self.assertEqual([payload for _, payload in terminal.pending], [b"second"])
+        self.assertEqual(self.fwd.pending_payloads(terminal), [b"second"])
         await wait_for(lambda: terminal.sent == 2, what="redelivery to new address")
         self.assertEqual(self.net.payloads("127.0.0.1:9412"), [b"second"])
 
@@ -319,7 +326,7 @@ class RegistrationTests(unittest.IsolatedAsyncioTestCase):
             "t", "127.0.0.1:9422", interval=0, program="b"
         )
         self.assertEqual(terminal.program, "b")
-        self.assertEqual(len(terminal.pending), 0)
+        self.assertEqual(self.fwd.pending_count(terminal), 0)
         self.fwd.ingest("a", b"stale")
         await asyncio.sleep(0.05)
         self.assertEqual(
@@ -347,6 +354,133 @@ class RegistrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["program"], "b")
         self.assertEqual(snapshot["address"], "127.0.0.1:9441")
         self.assertEqual(snapshot["interval"], 0.5)
+
+
+class ProgramCacheTests(unittest.IsolatedAsyncioTestCase):
+    """The per-program N-record cache and cursor accounting."""
+
+    async def asyncSetUp(self) -> None:
+        self.net = Network()
+        self.fwd = make_forwarder(self.net, max_pending=3)
+        self.addAsyncCleanup(self.fwd.close)
+
+    async def test_cache_is_bounded_to_n_even_without_subscribers(self) -> None:
+        for number in range(10):
+            self.fwd.ingest("a", f"c{number}".encode())
+        self.assertEqual(self.fwd.cache_occupancy("a"), 3)
+        stats = {item["id"]: item for item in self.fwd.cache_stats()}
+        self.assertEqual(stats["a"]["cache_records"], 3)
+        self.assertEqual(stats["a"]["max_pending"], 3)
+        self.assertEqual(stats["a"]["received"], 10)
+        self.assertEqual(stats["a"]["evicted"], 7)
+        # The retained records are the newest N, in arrival order.
+        cache = self.fwd._caches["a"]
+        self.assertEqual([r.payload for r in cache.records], [b"c7", b"c8", b"c9"])
+        # A known program with no subscribers still caches; unknown ones ignored.
+        self.fwd.ingest("zzz", b"nope")
+        self.assertEqual(self.fwd.cache_occupancy("zzz"), 0)
+
+    async def test_counters_are_exact_before_the_sender_ever_runs(self) -> None:
+        # A long interval means the terminal is still waiting for its first
+        # send timing while the whole burst lands synchronously.
+        terminal = await self.fwd.register(
+            "slow", "127.0.0.1:9501", interval=10.0, program="a"
+        )
+        for number in range(10):
+            self.fwd.ingest("a", f"q{number}".encode())
+
+        snapshot = self.fwd.snapshot(terminal)
+        self.assertEqual(snapshot["pending"], 3)
+        self.assertEqual(snapshot["dropped_overflow"], 7)
+        self.assertEqual(
+            self.fwd.pending_payloads(terminal), [b"q7", b"q8", b"q9"]
+        )
+        # In-flight packets are not counted: nothing has been claimed yet,
+        # and the cache occupancy itself never exceeds N.
+        self.assertEqual(self.fwd.cache_occupancy("a"), 3)
+
+    async def test_cache_bound_is_independent_of_terminal_count(self) -> None:
+        terminal_count = 20
+        for index in range(terminal_count):
+            self.net.block(f"127.0.0.1:{9600 + index}")
+        terminals = []
+        for index in range(terminal_count):
+            terminal = await self.fwd.register(
+                f"t{index}",
+                f"127.0.0.1:{9600 + index}",
+                interval=0,
+                program="a",
+            )
+            terminals.append(terminal)
+
+        # One packet is claimed by every terminal and stuck in flight.
+        self.fwd.ingest("a", b"start")
+        await wait_for(lambda: self.net.awaiting == terminal_count, what="all in flight")
+
+        # A burst far larger than N while all senders are blocked.
+        for number in range(1, 51):
+            self.fwd.ingest("a", f"b{number:02d}".encode())
+
+        # The program cache holds exactly N records regardless of M.
+        self.assertEqual(self.fwd.cache_occupancy("a"), 3)
+        # Every slow terminal keeps the newest N pending and accounts the same
+        # overflow: 51 arrivals total minus 3 retained minus the one in-flight
+        # "start" (whose eviction is not counted) = 47 dropped.
+        for terminal in terminals:
+            self.assertEqual(self.fwd.pending_count(terminal), 3)
+            self.assertEqual(terminal.dropped_overflow, 47)
+            self.assertEqual(
+                self.fwd.pending_payloads(terminal),
+                [b"b48", b"b49", b"b50"],
+            )
+        stats = {item["id"]: item for item in self.fwd.cache_stats()}
+        self.assertEqual(stats["a"]["subscribers"], terminal_count)
+        self.assertEqual(stats["a"]["cache_records"], 3)
+
+        for index in range(terminal_count):
+            gate = self.net.gates[_addr(f"127.0.0.1:{9600 + index}")]
+            gate.set()
+        await wait_for(
+            lambda: len(self.net.sent) == terminal_count * 4,
+            timeout=5.0,
+            what="all slow terminals drain",
+        )
+        for index in range(terminal_count):
+            address = f"127.0.0.1:{9600 + index}"
+            self.assertEqual(
+                self.net.payloads(address),
+                [b"start", b"b48", b"b49", b"b50"],
+            )
+
+    async def test_overflow_counter_survives_switch_and_keeps_accumulating(
+        self,
+    ) -> None:
+        terminal = await self.fwd.register(
+            "t", "127.0.0.1:9510", interval=10.0, program="a"
+        )
+        for number in range(6):
+            self.fwd.ingest("a", f"old{number}".encode())
+        # N=3: old0..old2 retained, old3..old5 overflowed.
+        self.assertEqual(terminal.dropped_overflow, 3)
+        self.assertEqual(self.fwd.pending_count(terminal), 3)
+
+        await self.fwd.switch_program("t", "b")
+        snapshot = self.fwd.snapshot(terminal)
+        self.assertEqual(snapshot["program"], "b")
+        self.assertEqual(snapshot["pending"], 0)
+        # Pre-switch overflow is cumulative and untouched by the switch.
+        self.assertEqual(snapshot["dropped_overflow"], 3)
+
+        # Overflow on the newly selected program accumulates on the same
+        # counter; only post-switch program-b packets are pending.
+        for number in range(5):
+            self.fwd.ingest("b", f"new{number}".encode())
+        snapshot = self.fwd.snapshot(terminal)
+        self.assertEqual(snapshot["pending"], 3)
+        self.assertEqual(snapshot["dropped_overflow"], 5)
+        self.assertEqual(
+            self.fwd.pending_payloads(terminal), [b"new2", b"new3", b"new4"]
+        )
 
 
 class _Receiver(asyncio.DatagramProtocol):
